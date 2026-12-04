@@ -7,7 +7,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 // ---------------- settings & saved state ----------------
-const DEF = { key: '', host: 'Nova', owner: 'Zak', channel: 'ZAK TV', lang: 'en-US', model: 'claude-haiku-5-5',
+const DEF = { key: '', host: 'Nova', owner: 'Zak', channel: 'ZAK TV', lang: 'en-US', model: '',
   cities: 'Kinshasa:-4.32:15.31,Paris:48.85:2.35,New York:40.71:-74.01,Tokyo:35.68:139.69' };
 const load = (k, d) => { try { return { ...d, ...JSON.parse(localStorage.getItem(k) || '{}') }; } catch { return { ...d }; } };
 let CFG = load('zaktv_cfg', DEF);
@@ -141,9 +141,37 @@ async function getNews() {
   return newsCache.items;
 }
 
-// ---------------- Claude (from the browser) ----------------
+// ---------------- AI brain: Groq (free, key starts with gsk_) or Anthropic (sk-ant-) ----------------
+const isGroq = () => CFG.key.startsWith('gsk_');
+const GROQ_MODELS = ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+let groqModel = 0, aiCooldownUntil = 0;
+async function callGroq(system, user) {
+  for (let tries = 0; tries < GROQ_MODELS.length; tries++) {
+    const model = CFG.model && !CFG.model.startsWith('claude') ? CFG.model : GROQ_MODELS[groqModel];
+    const body = { model, max_tokens: 1200, temperature: 0.9, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] };
+    if (model.includes('gpt-oss')) body.reasoning_effort = 'low';
+    const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + CFG.key }, body: JSON.stringify(body) });
+    if (r.ok) return (await r.json()).choices[0].message.content || '';
+    const err = await r.text(); console.warn('Groq', r.status, err);
+    if (r.status === 401) { addChat({ system: true, text: '⚠️ Groq key rejected — check ⚙️ settings' }); return ''; }
+    if (r.status === 429) { aiCooldownUntil = Date.now() + 60e3; return ''; } // free limit hit: simple mode for a minute
+    if (CFG.model && !CFG.model.startsWith('claude')) return '';
+    groqModel = (groqModel + 1) % GROQ_MODELS.length; // model unavailable: try the next one
+  }
+  return '';
+}
+async function callAnthropic(system, user) {
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': CFG.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+    body: JSON.stringify({ model: CFG.model && CFG.model.startsWith('claude') ? CFG.model : 'claude-haiku-5-5', max_tokens: 800, system, messages: [{ role: 'user', content: user }] }),
+  });
+  if (!r.ok) { console.warn('Claude', r.status, await r.text()); if (r.status === 401) addChat({ system: true, text: '⚠️ API key rejected — check ⚙️ settings' }); return ''; }
+  return (await r.json()).content.filter(c => c.type === 'text').map(c => c.text).join('');
+}
 async function askClaude(user) {
-  if (!CFG.key) return null;
+  if (!CFG.key || Date.now() < aiCooldownUntil) return null;
   const system = `You are ${CFG.host}, the warm, witty, high-energy host of "${CFG.channel}", a non-stop live TV show about weather and news. Your words are read aloud by text-to-speech, so: no emojis, no markdown, no stage directions, no lists. Sound natural and lively, like real live TV. The channel owner is ${CFG.owner}; treat him like the boss and a good friend.
 Viewers in the live chat right now (name - personality):
 ${online().map(b => `${b.name} - ${b.vibe}`).join('\n')}
@@ -151,16 +179,11 @@ Reply with ONLY a JSON object, nothing else:
 {"title": "short on-screen title", "host": "what you say out loud", "bots": [{"name": "viewer name", "text": "chat message"}]}
 Give 5-9 bot messages: short, casual live-chat style (lowercase, slang, emojis allowed in chat), each matching that viewer's personality and reacting to what you said. Only use viewer names from the list.`;
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': CFG.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-      body: JSON.stringify({ model: CFG.model, max_tokens: 800, system, messages: [{ role: 'user', content: user }] }),
-    });
-    if (!r.ok) { console.warn('Claude', r.status, await r.text()); if (r.status === 401) addChat({ system: true, text: '⚠️ API key rejected — check ⚙️ settings' }); return null; }
-    const text = (await r.json()).content.filter(c => c.type === 'text').map(c => c.text).join('');
+    const text = isGroq() ? await callGroq(system, user) : await callAnthropic(system, user);
+    if (!text) return null;
     const j = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
     return j.host ? { title: j.title, host: String(j.host), bots: Array.isArray(j.bots) ? j.bots.filter(b => b && b.text) : [] } : null;
-  } catch (e) { console.warn('Claude', e); return null; }
+  } catch (e) { console.warn('AI', e); return null; }
 }
 
 // ---------------- segments ----------------
@@ -377,7 +400,7 @@ $('sSave').onclick = () => {
   CFG = { ...CFG, key: $('sKey').value.trim(), host: $('sHost').value.trim() || DEF.host, owner: $('sOwner').value.trim() || DEF.owner, cities: $('sCities').value.trim() || DEF.cities };
   try { localStorage.setItem('zaktv_cfg', JSON.stringify(CFG)); } catch {}
   weatherCache = { at: 0, data: null }; $('msg').placeholder = `Write as ${CFG.owner}…`; $('settings').hidden = true;
-  addChat({ system: true, text: CFG.key ? '✅ AI brain connected' : 'Running in simple mode (no API key)' });
+  addChat({ system: true, text: CFG.key ? (isGroq() ? '✅ AI brain connected (Groq)' : '✅ AI brain connected (Claude)') : 'Running in simple mode (no API key)' });
 };
 
 // ---------------- start ----------------
@@ -386,7 +409,7 @@ $('enter').onclick = () => {
   $('gate').style.display = 'none'; $('app').hidden = false;
   $('chan').textContent = CFG.channel; $('msg').placeholder = `Write as ${CFG.owner}…`;
   document.body.dataset.theme = store.theme; stats(); pickVoice();
-  if (!CFG.key) addChat({ system: true, text: 'Tip: add your Anthropic API key in ⚙️ to make the host smart.' });
+  if (!CFG.key) addChat({ system: true, text: 'Tip: add a free Groq key (or Anthropic key) in ⚙️ to make the host smart.' });
   setTimeout(() => botSay(pick(online()), fill(pick(LINES.zak))), 2500);
   getNews(); startAmbient(); showLoop();
 };

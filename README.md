@@ -7,7 +7,7 @@ A non-stop AI weather & news show that runs entirely in your browser — perfect
 - **You** write in the chat (👑) or press 📞 to talk to the host by voice.
 
 ## Make the host smart
-Tap ⚙️ and paste an Anthropic API key. It's saved only in your browser (localStorage), never in this repo.
+Tap ⚙️ and paste a key: a **free Groq key** (console.groq.com → API Keys, starts with `gsk_`) or an Anthropic key (`sk-ant-`). It's saved only in your browser (localStorage), never in this repo.
 Without a key the show runs in simple template mode.
 
 ## Run
